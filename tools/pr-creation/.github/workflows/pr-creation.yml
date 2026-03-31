@@ -1,0 +1,263 @@
+# Copy this file to: .github/workflows/pr-creation.yml
+#
+# Runs on pull request updates and on pushes to main/master. Saves a markdown summary (diff
+# stats, line churn, file list) as a workflow artifact and, for PRs, posts a short comment.
+#
+# Fork PRs: workflows from forks may run with limited token permissions. Adjust settings if needed.
+# Future integrations: add steps using repository Secrets — never commit tokens.
+
+name: PR creation
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  push:
+    branches:
+      - main
+      - master
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  track-pull-request:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout PR head
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      - name: Build PR snapshot
+        run: |
+          mkdir -p pr-creation-out
+          PR_NUMBER=$(jq -r .pull_request.number "$GITHUB_EVENT_PATH")
+          PR_TITLE=$(jq -r .pull_request.title "$GITHUB_EVENT_PATH")
+          BASE_SHA=$(jq -r .pull_request.base.sha "$GITHUB_EVENT_PATH")
+          HEAD_SHA=$(jq -r .pull_request.head.sha "$GITHUB_EVENT_PATH")
+          SUMMARY_FILE="pr-creation-out/pr-${PR_NUMBER}-snapshot.md"
+          {
+            echo "# PR #${PR_NUMBER} snapshot"
+            echo
+            echo "**Title:** ${PR_TITLE}"
+            echo
+            echo "**Base:** ${BASE_SHA}  **Head:** ${HEAD_SHA}"
+            echo
+            echo "## Description (from GitHub)"
+            echo
+            jq -r '.pull_request.body // "_(no body)_"' "$GITHUB_EVENT_PATH"
+            echo
+            echo "## Diff stat (${BASE_SHA}...${HEAD_SHA})"
+            echo
+            git diff --stat "${BASE_SHA}...${HEAD_SHA}" || true
+            echo
+            echo "## Lines added / removed (repo totals — \`git diff --shortstat\`)"
+            echo
+            git diff --shortstat "${BASE_SHA}...${HEAD_SHA}" || true
+            echo
+            echo "## Per-file line churn (added TAB deleted TAB path — \`git diff --numstat\`)"
+            echo
+            echo "_Binary files show as a single hyphen in both columns._"
+            echo
+            git diff --numstat "${BASE_SHA}...${HEAD_SHA}" || true
+            echo
+            echo "## Patch size (rough volume / effort proxy)"
+            echo
+            PATCH_BYTES=$(git diff "${BASE_SHA}...${HEAD_SHA}" | wc -c)
+            echo "- **Unified diff size:** ${PATCH_BYTES} bytes (characters in raw patch text, including headers; not “chars in app code” — use line counts above for logic changes)."
+            echo "- **Interpretation:** higher insertions + deletions + diff bytes usually means more review surface; it is **not** equal to “hours of work.”"
+            echo
+            echo "## Files changed"
+            echo
+            git diff --name-only "${BASE_SHA}...${HEAD_SHA}" || true
+          } > "$SUMMARY_FILE"
+          {
+            echo "## PR #${PR_NUMBER} — ${PR_TITLE}"
+            echo
+            echo '```'
+            head -n 120 "$SUMMARY_FILE"
+            echo '```'
+            echo
+            echo "_Full snapshot uploaded as workflow artifact._"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload PR snapshot artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+          path: pr-creation-out/pr-${{ github.event.pull_request.number }}-snapshot.md
+          retention-days: 90
+
+      - name: Comment on PR
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const marker = '<!-- pr-creation-bot -->';
+            const prNumber = context.payload.pull_request.number;
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const body = [
+              '### PR creation workflow',
+              '',
+              'This run saved a **summary** of this PR (metadata + diff) as a **workflow artifact**. Open this run in the **Actions** tab to download it if you want a copy alongside GitHub’s own diff.',
+              '',
+              `- **Workflow run:** [Open run](${runUrl})`,
+              '',
+              '**Optional next steps:** Extend `.github/workflows/pr-creation.yml` with notifications (Slack, etc.) using **repository secrets**.',
+              '',
+              marker
+            ].join('\n');
+
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: prNumber,
+              per_page: 100
+            });
+
+            const existing = comments.find((c) => c.body && c.body.includes(marker));
+
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existing.id,
+                body
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: prNumber,
+                body
+              });
+            }
+
+      # Future integrations (example — uncomment and add repo secrets as needed):
+      # - name: Notify webhook
+      #   if: false
+      #   env:
+      #     WEBHOOK_URL: ${{ secrets.PR_CREATION_WEBHOOK_URL }}
+      #   run: |
+      #     curl -sS -X POST -H "Content-Type: application/json" \
+      #       -d "{\"text\":\"PR #${{ github.event.pull_request.number }} updated\"}" \
+      #       "$WEBHOOK_URL"
+
+  track-default-branch-push:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Build push snapshot (merge, direct push, or force-push)
+        run: |
+          mkdir -p pr-creation-out
+          NULL_SHA="0000000000000000000000000000000000000000"
+          BEFORE=$(jq -r .before "$GITHUB_EVENT_PATH")
+          AFTER=$(jq -r .after "$GITHUB_EVENT_PATH")
+          REF=$(jq -r .ref "$GITHUB_EVENT_PATH")
+          PUSHER=$(jq -r '.pusher.login // .pusher.name // "unknown"' "$GITHUB_EVENT_PATH")
+          SHORT_AFTER="${AFTER:0:7}"
+          SHORT_BEFORE="${BEFORE:0:7}"
+          SUMMARY_FILE="pr-creation-out/main-push-${AFTER}-snapshot.md"
+
+          {
+            echo "# Default-branch push snapshot"
+            echo
+            echo "**Ref:** ${REF}"
+            echo "**Before SHA:** ${BEFORE}"
+            echo "**After SHA:** ${AFTER}"
+            echo "**Pusher:** ${PUSHER}"
+            echo
+            echo "## Commits (webhook payload)"
+            echo
+            if [ "$(jq '.commits | length' "$GITHUB_EVENT_PATH")" -gt 0 ]; then
+              jq -r '.commits[] | "- " + (.id | .[0:7]) + " " + (.message | split("\n")[0])' "$GITHUB_EVENT_PATH"
+            else
+              echo "_(no commit list in payload — see diff below)_"
+            fi
+            echo
+            echo "## Diff stat (before → after)"
+            echo
+            if [ "$BEFORE" = "$NULL_SHA" ]; then
+              git show --stat --format="" "$AFTER" || true
+            elif git rev-parse --verify "${BEFORE}^{commit}" >/dev/null 2>&1; then
+              git diff --stat "${BEFORE}..${AFTER}" || true
+            else
+              echo "_Previous SHA not available in this clone (common after history rewrite). Showing tip commit only._"
+              git show --stat -1 "$AFTER" || true
+            fi
+            echo
+            echo "## Lines added / removed (totals) & per-file (\`--shortstat\` / \`--numstat\`)"
+            echo
+            if [ "$BEFORE" = "$NULL_SHA" ]; then
+              if git rev-parse --verify "${AFTER}^" >/dev/null 2>&1; then
+                git diff --shortstat "${AFTER}^..${AFTER}" || true
+                echo
+                git diff --numstat "${AFTER}^..${AFTER}" || true
+              else
+                echo "_Single new tip commit (no parent in range):_"
+                git log -1 --pretty=format: --shortstat "$AFTER" || true
+                echo
+                git show --numstat --format="" "$AFTER" || true
+              fi
+            elif git rev-parse --verify "${BEFORE}^{commit}" >/dev/null 2>&1; then
+              git diff --shortstat "${BEFORE}..${AFTER}" || true
+              echo
+              git diff --numstat "${BEFORE}..${AFTER}" || true
+            else
+              echo "_Range diff unavailable — tip commit only:_"
+              git log -1 --pretty=format: --shortstat "$AFTER" || true
+              echo
+              git show --numstat --format="" "$AFTER" || true
+            fi
+            echo
+            echo "## Patch size (bytes in unified diff — volume proxy)"
+            echo
+            if [ "$BEFORE" = "$NULL_SHA" ]; then
+              if git rev-parse --verify "${AFTER}^" >/dev/null 2>&1; then
+                PATCH_BYTES=$(git diff "${AFTER}^..${AFTER}" | wc -c)
+              else
+                PATCH_BYTES=$(git show -p --format="" "$AFTER" | wc -c)
+              fi
+            elif git rev-parse --verify "${BEFORE}^{commit}" >/dev/null 2>&1; then
+              PATCH_BYTES=$(git diff "${BEFORE}..${AFTER}" | wc -c)
+            else
+              PATCH_BYTES=$(git show -p --format="" "$AFTER" | wc -c)
+            fi
+            echo "- **Unified diff size:** ${PATCH_BYTES} bytes."
+            echo
+            echo "## Files changed"
+            echo
+            if [ "$BEFORE" = "$NULL_SHA" ]; then
+              git show --name-only --format="" "$AFTER" || true
+            elif git rev-parse --verify "${BEFORE}^{commit}" >/dev/null 2>&1; then
+              git diff --name-only "${BEFORE}..${AFTER}" || true
+            else
+              git show --name-only --format="" "$AFTER" || true
+            fi
+          } > "$SUMMARY_FILE"
+
+          {
+            echo "## Push to ${REF} — ${SHORT_AFTER}"
+            echo
+            echo "**Pusher:** ${PUSHER}  **Range:** \`${SHORT_BEFORE}..${SHORT_AFTER}\`"
+            echo
+            echo '```'
+            head -n 120 "$SUMMARY_FILE"
+            echo '```'
+            echo
+            echo "_Full snapshot uploaded as workflow artifact._"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload push snapshot artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: main-push-${{ github.run_id }}-${{ github.sha }}
+          path: pr-creation-out/main-push-${{ github.event.after }}-snapshot.md
+          retention-days: 90
