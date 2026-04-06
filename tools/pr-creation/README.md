@@ -16,8 +16,11 @@ _In the **BI tools** repo this pack lives at **`tools/pr-creation/`**. Copy this
 
 3. In GitHub: **Settings → Actions** (and **branch protection** if you use it) — allow workflows as you normally would for this repo.
 
-The workflow runs when you **open or update a pull request** and when someone **pushes to `main` or `master`**. It saves a small **markdown summary** as a **workflow artifact** you can download from the **Actions** tab. 
-On pull requests it also leaves a short **comment** with a link to that run.
+The workflow runs when you **open or update a pull request** and when someone **pushes to `main` or `master`**. It saves a **markdown summary** (diff stats, file list, **review scope**) as a **workflow artifact** you can download from the **Actions** tab. On pull requests it also leaves a short **comment** with a link to that run and the same **file-count / small-PR** line.
+
+Purpose and thresholds are **documented at the top of `pr-creation.yml`** (no dependency on an external PR or wiki). **Small PR** defaults to **≤ 3 files** in the diff; change `SMALL_PR_MAX_FILES` in both jobs in the YAML if your team agrees on another number. That label is informational only—not a merge gate.
+
+The **`/create_pr_github`** slash command uses the **same rule** in **`commands/create_pr_github.md`** under **Definitions**—keep that section and `SMALL_PR_MAX_FILES` in sync if you change the threshold.
 
 ---
 

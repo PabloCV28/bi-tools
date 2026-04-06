@@ -1,10 +1,16 @@
 # Copy this file to: .github/workflows/pr-creation.yml
 #
-# Runs on pull request updates and on pushes to main/master. Saves a markdown summary (diff
-# stats, line churn, file list) as a workflow artifact and, for PRs, posts a short comment.
+# Purpose (self-contained — do not rely on external PRs or docs for meaning):
+#   - On pull_request (open/sync/reopen): build a markdown snapshot vs the PR base branch,
+#     upload it as an Actions artifact, and post/update one bot comment on the PR.
+#   - On push to main/master: build a markdown snapshot for that push range, upload artifact.
+# Snapshot includes: title/body, diff stat, shortstat, numstat, patch bytes, file list,
+# and a "Review scope" section using only constants defined below.
 #
-# Fork PRs: workflows from forks may run with limited token permissions. Adjust settings if needed.
-# Future integrations: add steps using repository Secrets — never commit tokens.
+# Small-PR threshold (edit one place): SMALL_PR_MAX_FILES — counts distinct paths in the diff.
+#   Default 3. Not a merge gate; informational label for reviewers.
+#
+# Fork PRs: token permissions may be limited. Future notifications: use repository Secrets only.
 
 name: PR creation
 
@@ -32,13 +38,18 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
 
       - name: Build PR snapshot
+        id: build-pr-snapshot
         run: |
           mkdir -p pr-creation-out
+          SMALL_PR_MAX_FILES=3
           PR_NUMBER=$(jq -r .pull_request.number "$GITHUB_EVENT_PATH")
           PR_TITLE=$(jq -r .pull_request.title "$GITHUB_EVENT_PATH")
           BASE_SHA=$(jq -r .pull_request.base.sha "$GITHUB_EVENT_PATH")
           HEAD_SHA=$(jq -r .pull_request.head.sha "$GITHUB_EVENT_PATH")
           SUMMARY_FILE="pr-creation-out/pr-${PR_NUMBER}-snapshot.md"
+          FILE_COUNT=$(git diff --name-only "${BASE_SHA}...${HEAD_SHA}" 2>/dev/null | wc -l)
+          FILE_COUNT=$(echo "$FILE_COUNT" | tr -d '[:space:]')
+          : "${FILE_COUNT:=0}"
           {
             echo "# PR #${PR_NUMBER} snapshot"
             echo
@@ -73,7 +84,19 @@ jobs:
             echo "## Files changed"
             echo
             git diff --name-only "${BASE_SHA}...${HEAD_SHA}" || true
+            echo
+            echo "## Review scope (criteria live only in this workflow)"
+            echo
+            echo "- **Files touched:** ${FILE_COUNT}"
+            echo "- **Small PR (default definition):** ≤${SMALL_PR_MAX_FILES} files in the diff above. Change \`SMALL_PR_MAX_FILES\` in \`pr-creation.yml\` if your team standard differs."
+            if [ "${FILE_COUNT}" -le "${SMALL_PR_MAX_FILES}" ]; then
+              echo "- **This PR vs threshold:** within small-PR range."
+            else
+              echo "- **This PR vs threshold:** above small-PR range (wider change set)."
+            fi
           } > "$SUMMARY_FILE"
+          echo "file_count=${FILE_COUNT}" >> "$GITHUB_OUTPUT"
+          echo "small_pr_max_files=${SMALL_PR_MAX_FILES}" >> "$GITHUB_OUTPUT"
           {
             echo "## PR #${PR_NUMBER} — ${PR_TITLE}"
             echo
@@ -93,19 +116,30 @@ jobs:
 
       - name: Comment on PR
         uses: actions/github-script@v7
+        env:
+          PR_FILE_COUNT: ${{ steps.build-pr-snapshot.outputs.file_count }}
+          SMALL_PR_MAX_FILES: ${{ steps.build-pr-snapshot.outputs.small_pr_max_files }}
         with:
           script: |
             const marker = '<!-- pr-creation-bot -->';
             const prNumber = context.payload.pull_request.number;
             const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const n = parseInt(process.env.PR_FILE_COUNT || '0', 10);
+            const maxSmall = parseInt(process.env.SMALL_PR_MAX_FILES || '3', 10);
+            const within = Number.isFinite(n) && Number.isFinite(maxSmall) && n <= maxSmall;
+            const scopeLine =
+              `**Change scope:** ${n} file(s). **Small PR** here means ≤${maxSmall} files (defined in \`.github/workflows/pr-creation.yml\` — not a merge rule). This PR is **${within ? 'within' : 'above'}** that threshold.`;
+
             const body = [
               '### PR creation workflow',
               '',
-              'This run saved a **summary** of this PR (metadata + diff) as a **workflow artifact**. Open this run in the **Actions** tab to download it if you want a copy alongside GitHub’s own diff.',
+              'This run saved a **summary** of this PR (metadata, diff stats, file list, review-scope line count) as a **workflow artifact**. Open this run in the **Actions** tab to download it.',
+              '',
+              scopeLine,
               '',
               `- **Workflow run:** [Open run](${runUrl})`,
               '',
-              '**Optional next steps:** Extend `.github/workflows/pr-creation.yml` with notifications (Slack, etc.) using **repository secrets**.',
+              '**Optional:** Add Slack or other notifications in the same workflow using **repository secrets** (never commit tokens).',
               '',
               marker
             ].join('\n');
@@ -157,6 +191,7 @@ jobs:
       - name: Build push snapshot (merge, direct push, or force-push)
         run: |
           mkdir -p pr-creation-out
+          SMALL_PR_MAX_FILES=3
           NULL_SHA="0000000000000000000000000000000000000000"
           BEFORE=$(jq -r .before "$GITHUB_EVENT_PATH")
           AFTER=$(jq -r .after "$GITHUB_EVENT_PATH")
@@ -240,6 +275,25 @@ jobs:
               git diff --name-only "${BEFORE}..${AFTER}" || true
             else
               git show --name-only --format="" "$AFTER" || true
+            fi
+            echo
+            echo "## Review scope (criteria live only in this workflow)"
+            echo
+            if [ "$BEFORE" = "$NULL_SHA" ]; then
+              FILE_COUNT=$(git show --name-only --format="" "$AFTER" 2>/dev/null | wc -l)
+            elif git rev-parse --verify "${BEFORE}^{commit}" >/dev/null 2>&1; then
+              FILE_COUNT=$(git diff --name-only "${BEFORE}..${AFTER}" 2>/dev/null | wc -l)
+            else
+              FILE_COUNT=$(git show --name-only --format="" "$AFTER" 2>/dev/null | wc -l)
+            fi
+            FILE_COUNT=$(echo "$FILE_COUNT" | tr -d '[:space:]')
+            : "${FILE_COUNT:=0}"
+            echo "- **Files touched:** ${FILE_COUNT}"
+            echo "- **Small PR threshold (same as pull_request job):** ≤${SMALL_PR_MAX_FILES} files."
+            if [ "${FILE_COUNT}" -le "${SMALL_PR_MAX_FILES}" ]; then
+              echo "- **This push vs threshold:** within small-PR range."
+            else
+              echo "- **This push vs threshold:** above small-PR range."
             fi
           } > "$SUMMARY_FILE"
 
